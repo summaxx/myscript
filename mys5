@@ -1,6 +1,222 @@
 #!/bin/bash
+set -euo pipefail
+
+# 默认值保持原脚本行为：只监听 1024、无账号密码。
+# 也可以用环境变量 GOST_PORTS / GOST_SOCKS_USER / GOST_SOCKS_PASS 预先指定，
+# 命令行参数会覆盖环境变量。
+PORT_SPEC="${GOST_PORTS:-1024}"
+SOCKS_USER="${GOST_SOCKS_USER:-}"
+SOCKS_PASS="${GOST_SOCKS_PASS:-}"
+DRY_RUN=0
+NAMED_ARGS_USED=0
+POSITIONAL_ARGS=()
+PORT_LIST=()
+
+usage() {
+  cat <<'EOF'
+用法：
+  bash install-gost-socks5.sh --ports 1024-1033 --user alice --pass '你的密码'
+  bash install-gost-socks5.sh 1024-1033 alice '你的密码'
+
+参数：
+  -p, --ports PORTS       端口：单个 1024、范围 1024-1033，
+                          或组合 1024,1026-1030（默认 1024）
+  -u, --user USERNAME     SOCKS5 用户名
+      --pass PASSWORD     SOCKS5 密码（也可用 --password）
+      --dry-run           只打印将要生成的 config.json，不安装
+  -h, --help              显示帮助
+
+说明：
+  用户名和密码必须同时提供；都不提供时为无验证 SOCKS5。
+  密码含特殊字符时请用单引号包住，例如 --pass 'p@ss:word#1'。
+  也可以把密码放环境变量里，避免出现在命令历史中：
+    GOST_SOCKS_PASS='你的密码' bash install-gost-socks5.sh \
+      --ports 1024-1033 --user alice
+EOF
+}
+
+die() {
+  echo "错误：$*" >&2
+  exit 1
+}
+
+need_value() {
+  # $1=参数名 $2=剩余参数个数
+  [[ "$2" -ge 2 ]] || die "$1 后面缺少值"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--port|--ports)
+      need_value "$1" "$#"
+      PORT_SPEC="$2"
+      NAMED_ARGS_USED=1
+      shift 2
+      ;;
+    --port=*|--ports=*)
+      PORT_SPEC="${1#*=}"
+      NAMED_ARGS_USED=1
+      shift
+      ;;
+    -u|--user|--username)
+      need_value "$1" "$#"
+      SOCKS_USER="$2"
+      NAMED_ARGS_USED=1
+      shift 2
+      ;;
+    --user=*|--username=*)
+      SOCKS_USER="${1#*=}"
+      NAMED_ARGS_USED=1
+      shift
+      ;;
+    --pass|--password)
+      need_value "$1" "$#"
+      SOCKS_PASS="$2"
+      NAMED_ARGS_USED=1
+      shift 2
+      ;;
+    --pass=*|--password=*)
+      SOCKS_PASS="${1#*=}"
+      NAMED_ARGS_USED=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [[ $# -gt 0 ]]; do
+        POSITIONAL_ARGS+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      die "未知参数：$1（用 --help 查看用法）"
+      ;;
+    *)
+      POSITIONAL_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+# 位置参数写法：端口范围 用户名 密码
+if [[ ${#POSITIONAL_ARGS[@]} -gt 0 ]]; then
+  [[ "$NAMED_ARGS_USED" -eq 0 ]] || die "命名参数和位置参数不要混用"
+  [[ ${#POSITIONAL_ARGS[@]} -le 3 ]] || die "位置参数最多 3 个：端口范围 用户名 密码"
+  PORT_SPEC="${POSITIONAL_ARGS[0]}"
+  [[ ${#POSITIONAL_ARGS[@]} -ge 2 ]] && SOCKS_USER="${POSITIONAL_ARGS[1]}"
+  [[ ${#POSITIONAL_ARGS[@]} -ge 3 ]] && SOCKS_PASS="${POSITIONAL_ARGS[2]}"
+fi
+
+# 解析端口：单个、范围、逗号组合；去重并保持顺序。
+parse_ports() {
+  local spec="$1"
+  local -a parts=()
+  local part start end port
+  local -A seen=()
+
+  [[ -n "$spec" ]] || die "端口不能为空"
+  IFS=',' read -r -a parts <<< "$spec"
+
+  for part in "${parts[@]}"; do
+    # 去掉首尾空格
+    part="${part#"${part%%[![:space:]]*}"}"
+    part="${part%"${part##*[![:space:]]}"}"
+
+    if [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      start=$((10#${BASH_REMATCH[1]}))
+      end=$((10#${BASH_REMATCH[2]}))
+    elif [[ "$part" =~ ^[0-9]+$ ]]; then
+      start=$((10#$part))
+      end="$start"
+    else
+      die "端口格式不正确：'$part'（示例：1024 或 1024-1033 或 1024,1026-1030）"
+    fi
+
+    [[ "$start" -ge 1 && "$end" -le 65535 ]] || die "端口必须在 1-65535 之间：$part"
+    [[ "$start" -le "$end" ]] || die "端口范围起始值不能大于结束值：$part"
+
+    for ((port = start; port <= end; port++)); do
+      if [[ -z "${seen[$port]:-}" ]]; then
+        seen[$port]=1
+        PORT_LIST+=("$port")
+      fi
+      [[ ${#PORT_LIST[@]} -le 10000 ]] || die "端口数量超过 10000，请缩小范围"
+    done
+  done
+
+  [[ ${#PORT_LIST[@]} -gt 0 ]] || die "没有解析到有效端口"
+}
+
+# SOCKS5 账号密码校验
+validate_auth() {
+  if [[ -n "$SOCKS_USER" && -z "$SOCKS_PASS" ]]; then
+    die "已指定用户名，但没有指定密码（--pass）"
+  fi
+  if [[ -z "$SOCKS_USER" && -n "$SOCKS_PASS" ]]; then
+    die "已指定密码，但没有指定用户名（--user）"
+  fi
+  # SOCKS5 用户名/密码长度上限 255 字节；这里按字符数粗查，
+  # 换行等控制字符会破坏配置，直接拒绝。
+  if [[ "$SOCKS_USER" == *[$'\n\r\t']* || "$SOCKS_PASS" == *[$'\n\r\t']* ]]; then
+    die "用户名和密码不能包含换行或制表符"
+  fi
+  [[ ${#SOCKS_USER} -le 255 ]] || die "用户名太长（最多 255）"
+  [[ ${#SOCKS_PASS} -le 255 ]] || die "密码太长（最多 255）"
+}
+
+# 把用户名/密码做 URL 百分号编码，@ : / ? # % 等特殊字符才不会
+# 破坏 socks5://user:pass@:port 的解析；gost 会解码回原值。
+url_encode() {
+  local LC_ALL=C
+  local s="$1" out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      [A-Za-z0-9._~-]) out+="$c" ;;
+      *) printf -v c '%%%02X' "'$c"; out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# 生成 config.json 内容（每个端口一个 ServeNode，共用同一套账号密码）
+build_config() {
+  local auth="" nodes="" port comma
+  if [[ -n "$SOCKS_USER" ]]; then
+    auth="$(url_encode "$SOCKS_USER"):$(url_encode "$SOCKS_PASS")@"
+  fi
+
+  for port in "${PORT_LIST[@]}"; do
+    comma=","
+    [[ "$port" == "${PORT_LIST[-1]}" ]] && comma=""
+    nodes+="    \"socks5://${auth}:${port}\"${comma}"$'\n'
+  done
+  # 去掉最后一个换行，heredoc 里排版更整齐
+  nodes="${nodes%$'\n'}"
+
+  cat <<EOF
+{
+  "Debug": true,
+  "Retries": 0,
+  "ServeNodes": [
+${nodes}
+  ]
+}
+EOF
+}
 
 function Installation_dependency() {
+  # 已有 gzip 和 wget 就跳过，省一次 apt-get update
+  if command -v gzip >/dev/null 2>&1 && command -v wget >/dev/null 2>&1; then
+    return
+  fi
   # 自动识别包管理器并安装 gzip 和 wget
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update -y
@@ -9,13 +225,19 @@ function Installation_dependency() {
     yum install -y gzip wget
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y gzip wget
+  else
+    die "未找到 apt-get/yum/dnf，请先手动安装 gzip 和 wget"
   fi
 }
 
 function Install_Gost() {
+  [[ "$EUID" -eq 0 ]] || die "请用 root 运行（或加 sudo）"
+  command -v systemctl >/dev/null 2>&1 || die "未找到 systemctl，此脚本需要 systemd"
+
   Installation_dependency
 
   # 自动识别系统架构 (Oracle ARM 为 aarch64 -> arm64)
+  local ARCH GOST_ARCH GOST_VER FILE_NAME TMP_DIR
   ARCH=$(uname -m)
   case "${ARCH}" in
     x86_64 | amd64)
@@ -25,42 +247,53 @@ function Install_Gost() {
       GOST_ARCH="arm64"
       ;;
     *)
-      echo "不支持的 CPU 架构: ${ARCH}"
-      exit 1
+      die "不支持的 CPU 架构: ${ARCH}"
       ;;
   esac
 
   GOST_VER="2.11.5"
   FILE_NAME="gost-linux-${GOST_ARCH}-${GOST_VER}"
 
-  # 下载并安装对应架构的 gost
-  wget -O "${FILE_NAME}.gz" "https://github.com/ginuerzh/gost/releases/download/v${GOST_VER}/${FILE_NAME}.gz"
-  gunzip -f "${FILE_NAME}.gz"
-  mv "${FILE_NAME}" /usr/bin/gost
-  chmod +x /usr/bin/gost
+  # 下载并安装对应架构的 gost（下到临时目录，不污染当前目录）
+  TMP_DIR=$(mktemp -d)
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  wget -O "${TMP_DIR}/${FILE_NAME}.gz" "https://github.com/ginuerzh/gost/releases/download/v${GOST_VER}/${FILE_NAME}.gz"
+  gunzip -f "${TMP_DIR}/${FILE_NAME}.gz"
+  install -m 0755 "${TMP_DIR}/${FILE_NAME}" /usr/bin/gost
 
   # 配置 systemd 服务
-  wget --no-check-certificate -O /usr/lib/systemd/system/gost.service https://raw.githubusercontent.com/KANIKIG/Multi-EasyGost/master/gost.service
+  mkdir -p /usr/lib/systemd/system
+  wget -O /usr/lib/systemd/system/gost.service https://raw.githubusercontent.com/KANIKIG/Multi-EasyGost/master/gost.service
   chmod 644 /usr/lib/systemd/system/gost.service
 
-  # 写入配置文件
+  # 写入配置文件（含密码，目录 700、文件 600，不要再用 755）
   mkdir -p /etc/gost
-  cat >/etc/gost/config.json <<EOF
-{
-  "Debug": true,
-  "Retries": 0,
-  "ServeNodes": [
-    "socks5://:1024"
-  ]
-}
-EOF
-  chmod -R 755 /etc/gost
+  chmod 700 /etc/gost
+  ( umask 077; build_config > /etc/gost/config.json )
+  chmod 600 /etc/gost/config.json
 
   # 重载并启动服务
   systemctl daemon-reload
   systemctl enable gost
   systemctl restart gost
+  systemctl is-active --quiet gost || die "gost 启动失败，请看：journalctl -u gost -n 50 --no-pager"
+
+  echo "gost 已启动：SOCKS5 端口 ${PORT_SPEC}（共 ${#PORT_LIST[@]} 个）"
+  if [[ -n "$SOCKS_USER" ]]; then
+    echo "验证：用户名 ${SOCKS_USER}（密码为你传入的值）"
+  else
+    echo "警告：未设置用户名密码，这是无验证 SOCKS5，公网可被任何人使用"
+  fi
+  echo "提醒：云厂商安全组和系统防火墙需放行这些端口的 TCP 和 UDP"
 }
+
+parse_ports "$PORT_SPEC"
+validate_auth
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  build_config
+  exit 0
+fi
 
 Install_Gost
 bash <(wget -qO- https://github.com/summaxx/myscript/raw/master/iptables-save) 1.1.1.1
